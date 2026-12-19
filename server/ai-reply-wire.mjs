@@ -39,3 +39,25 @@ export function compactReplyWire(input) {
   // A size guard, not a token/price/quality assertion.
   return JSON.stringify(result).length + replyWireReferencePrompt.length < JSON.stringify(input).length ? result : input;
 }
+
+// Keep group identities and quote objects inline. Only repeated field names move
+// to the header. Missing or unfamiliar metadata remains in the per-row fields.
+export function compactGroupReply(input) {
+  const rows = input?.messages;
+  if (input?.mode !== 'reply' || input.kind !== 'group' || input.sourceIndexVersion !== 2 ||
+      Object.hasOwn(input, 'messageEncoding') || !Array.isArray(rows) || rows.length < 8 ||
+      !rows.every(m => m?.id && m.speaker && m.direction === m.speaker.role &&
+        ['self', 'other'].includes(m.direction))) return input;
+  const keys = ['id', 'direction', 'speaker', 'sender', 'authorship', 'aiGenerated', 'timestamp',
+    'sourceDate', 'temporal', 'pending'].filter(k => rows.every(m => Object.hasOwn(m, k) && m[k] !== undefined));
+  const packed = rows.map(m => [...keys.map(k => m[k]),
+    Object.fromEntries(Object.entries(m).filter(([k]) => !keys.includes(k)))]);
+  const messageEncoding = { version: 2, columns: [...keys, 'fields'],
+    rule: '每行按列名读取，speaker为该行原话作者，fields内保留原文、引用及其他字段，勿将不同群成员合并。' };
+  const result = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (k === 'messages') Object.assign(result, { messageEncoding, messages: packed });
+    else result[k] = v;
+  }
+  return JSON.stringify(result).length + replyWireReferencePrompt.length + 256 < JSON.stringify(input).length ? result : input;
+}

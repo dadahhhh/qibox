@@ -1,7 +1,7 @@
 import { AppError } from './files.mjs';
 
 export const groupRealtimeIntervalMs = 60000;
-export const groupRealtimeDelayMs = options => options?.realtimeMode === 'proactive' ? 12000 : groupRealtimeIntervalMs;
+export const groupRealtimeDelayMs = options => options?.realtimeMode === 'proactive' ? 5000 : groupRealtimeIntervalMs;
 
 export const groupDefaults = () => ({ atMe: false, atAll: false, realtime: false, realtimeMode: 'normal' });
 export const groupReplyEnabled = options => ['atMe', 'atAll', 'realtime'].some(key => options?.[key] === true);

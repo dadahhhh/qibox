@@ -1,3 +1,4 @@
+import { handshakeFailure, inspectGatewayError } from './ai-latency.mjs';
 import { hasSpeakerTurns, speakerTurns, speakerHistory, replyRelations, confirmedSpeakerHistory } from './ai-speakers.mjs';
 import { assertReplyRoleInput, assertReplyRoleDraft, replyRolePrompt, replyRoleBindingPrompt, replyRoleEvidencePrompt, replySelfCheckPrompt, replyEvidencePlanPrompt, replyConversationFinishPrompt, replyDraftCheckPrompt, replyCompositionPrompt, replyCurrentWritingTask } from './ai-reply-role.mjs';
 import { createCipheriv, createDecipheriv, randomBytes, createHash } from 'node:crypto';
@@ -6,7 +7,7 @@ import path from 'node:path';
 import { isIP } from 'node:net';
 import { AppError } from './files.mjs';
 import { compactModelInput, compactReportInput, encodeModelRequest, modelInputReferencePrompt } from './ai-model-input.mjs';
-import { compactReplyWire, replyWireReferencePrompt } from './ai-reply-wire.mjs';
+import { compactGroupReply, compactReplyWire, replyWireReferencePrompt } from './ai-reply-wire.mjs';
 import { textField } from './ai-schema.mjs';
 import { readableMediaInput } from './ai-media-input.mjs';
 import { replyFixedRules } from './ai-reply-prompt.mjs';
@@ -21,7 +22,7 @@ export function providerValue(value, previous = {}, { discovery = false } = {}) 
   if (url.protocol === 'http:' && !privateHost) throw new AppError('公网模型服务请使用 HTTPS 地址');
   const result = { baseUrl: url.href.replace(/\/+$/, ''), model: textField(value.model || '', 160, !discovery), timeout: Number(value.timeout ?? 60), consent: value.consent === true, protocol: value.protocol || 'openai' };
   if (!['openai', 'anthropic'].includes(result.protocol)) throw new AppError('请选择支持的接口类型');
-  if (!Number.isInteger(result.timeout) || result.timeout < 10 || result.timeout > 120) throw new AppError('超时应为 10–120 秒');
+  if (!Number.isInteger(result.timeout) || result.timeout < 10 || result.timeout > 300) throw new AppError('超时应为 10–300 秒');
   if (typeof value.apiKey !== 'string' && value.apiKey !== undefined) throw new AppError('请检查 API Key');
   // 未提交新密钥（如编辑已有模型且未改动 API Key 字段）时沿用已保存密钥；
   // 服务地址或接口类型变化不影响密钥保留；显式传 clearKey 才清除。
@@ -362,7 +363,8 @@ export class AIProvider {
     const modelInput = completeReplyPolicy ? { ...replyInput, writeNextMessage: replyCurrentWritingTask }
       : format === 'report' ? compactReportInput(compacted) : compacted;
     const encoded = encodeModelRequest(wireSystem, modelInput);
-    const transportInput = completeReplyPolicy && encoded.system.endsWith(replyCompositionPrompt) ? compactReplyWire(encoded.input) : encoded.input;
+    const pack = input.kind === 'group' && config.model === 'gpt-6.1-terra' ? compactGroupReply : compactReplyWire;
+    const transportInput = completeReplyPolicy && encoded.system.endsWith(replyCompositionPrompt) ? pack(encoded.input) : encoded.input;
     const transportSystem = transportInput === encoded.input ? encoded.system
       : encoded.system.slice(0, -replyCompositionPrompt.length) + replyWireReferencePrompt + replyCompositionPrompt;
     const text = JSON.stringify(transportInput);
@@ -420,6 +422,10 @@ export class AIProvider {
         received = true;
         trace.response(response.status);
         if (!response.ok) {
+          if (input.mode === 'reply' && response.status >= 500) {
+            const failure = await inspectGatewayError(response);
+            if (failure) throw failure;
+          }
           let modelError = '', modelErrorCode = '', modelErrorType = '';
           if ([400, 413, 415, 422].includes(response.status)) {
             try {
@@ -429,7 +435,7 @@ export class AIProvider {
               modelErrorCode = String(data?.error?.code || data?.code || '').slice(0, 80);
               modelErrorType = String(data?.error?.type || data?.type || '').slice(0, 80);
             } catch {}
-          } else await response.body?.cancel();
+          } else if (!response.bodyUsed) await response.body?.cancel();
           const contextTooLarge = /context.{0,30}(?:length|limit|window|exceed|too long)|(?:input|prompt|request).{0,30}(?:too long|too large|exceed)|(?:token|字符|上下文).{0,30}(?:limit|exceed|too many|超|过长)/i.test(modelError);
           if (response.status === 400 || response.status === 413 || response.status === 422)
             console.warn('[ai-model-rejected]', JSON.stringify({ status: response.status, contextTooLarge,
@@ -476,6 +482,9 @@ export class AIProvider {
         let data;
         try { data = JSON.parse(Buffer.concat(parts).toString()); }
         catch { throw new AppError('模型接口未返回有效数据，请检查服务地址和接口类型', 502, 'ai_model_response'); }
+        // A non-streaming gateway may already have flushed HTTP 200 keepalives.
+        const failure = input.mode === 'reply' && handshakeFailure(data);
+        if (failure) throw failure;
         // Retain available usage even if the structured status/envelope is
         // rejected. This observation never dispatches a recovery request.
         if (structuredReply) { trace.usage(data.usage); data = structuredReplyResult(data); }

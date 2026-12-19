@@ -1,3 +1,4 @@
+import { replyBackoffMs } from './ai-latency.mjs';
 import { replyRhythm } from './ai-reply-rhythm.mjs';
 import { initDefaultStyleAccounts, rememberDefaultStyle, switchDefaultStyleAccount, verifyDefaultStyleAccount, saveDefaultStyleChange } from './ai-default-style-scope.mjs';
 import { initReplyLimitAccounts, replyLimitsForAccount, migrateReplyLimitIdentity } from './ai-reply-limit-scope.mjs';
@@ -983,11 +984,29 @@ export class AIAssistant {
         index = new Map(rows.sessions.map(row => [row.id, row]));
       } catch { index = null; }
     }
+    // Keep explicitly watched conversations responsive even during index outages.
+    const priority = targets.filter(id => important.has(id));
+    const rotate = (rows, limit, key) => {
+      const start = (this[key] || 0) % (rows.length || 1);
+      const count = Math.min(rows.length, limit);
+      this[key] = (start + count) % (rows.length || 1);
+      return Array.from({ length: count }, (_, i) => rows[(start + i) % rows.length]);
+    };
+    const reportWatch = batch => {
+      if ((this.watchReportCount || 0) < 5 || this.watchReportIndex !== !!index) {
+        console.info('[qi-watch-v1]', JSON.stringify({ index: !!index, total: targets.length,
+          priority: priority.length, covered: batch.filter(id => important.has(id)).length,
+          batch: batch.length, at: this.now() }));
+        this.watchReportCount = (this.watchReportCount || 0) + 1;
+        this.watchReportIndex = !!index;
+      }
+      return batch;
+    };
     if (!index) {
-      // 回退：与改造前完全一致的轮转。
-      const count = Math.min(targets.length, 5), start = (this.watchIndex || 0) % targets.length;
-      this.watchIndex = (start + count) % targets.length;
-      return Array.from({ length: count }, (_, position) => targets[(start + position) % targets.length]);
+      const urgent = rotate(priority, 3, 'replyWatchIndex');
+      const background = targets.filter(id => !important.has(id));
+      const rest = rotate(background, 5, 'watchIndex');
+      return reportWatch([...urgent, ...rest]);
     }
     // 没有会话行的对象（通讯录里有、聊天列表里没有）仍按轮转覆盖，避免它们永远读不到；
     // 有会话行的对象一律由索引决定。
@@ -1006,7 +1025,9 @@ export class AIAssistant {
     changed.sort((a, b) => b.at - a.at);
     const watched = [...new Set([...keep, ...changed.map(entry => entry.id), ...Array.from({ length: rotating }, (_, position) => unseen[(start + position) % unseen.length])])];
     for (const id of Array.from(this.sessionSeen.keys())) if (!index.has(this.data.profiles[id]?.contact)) this.sessionSeen.delete(id);
-    return watched.slice(0, 24);
+    const first = rotate(watched.filter(id => important.has(id)), 8, 'indexPriorityCursor');
+    const batch = [...new Set([...first, ...watched])].slice(0, 24);
+    return reportWatch(batch);
   }
   // 读取成功后才记账：读取失败不落基线，下一拍仍按「变了」重试（受 readRetryAt 冷却）。
   markSessionSeen(id) { const token = this.watchTokens.get(id); if (token) this.sessionSeen.set(id, token); }
@@ -2771,7 +2792,8 @@ export class AIAssistant {
     const from = range === 'takeover' ? takeoverStart : range === 'day' ? now - 86400000 : range === 'week' ? now - 7 * 86400000 : range === 'month' ? now - 30 * 86400000 : null;
     // Reading a report must survive a new manual WeChat input, which cancels
     // reply generation through this.controller. Bound this read independently.
-    const signal = this.learningModelSignal(AbortSignal.timeout(125000));
+    const summaryTimeoutMs = Math.max(125000, ((this.modelFor('analysis')?.timeout || 60) + 15) * 1000);
+    const signal = this.learningModelSignal(AbortSignal.timeout(summaryTimeoutMs));
     const snapshot = typeof this.bridge.readRange === 'function'
       ? await readStableRange(this.bridge, { account, contact: profile.contact, from: Math.max(0, Math.floor((from ?? 0) / 1000)), to: Math.ceil(now / 1000) + 1, signal })
       : await this.read(profile, signal);
@@ -3178,7 +3200,7 @@ export class AIAssistant {
       profileId ||= context.profileId || null;
       const message = error instanceof AppError ? safeErrorText(error.message, this.errorSecrets()) : 'AI 操作暂未完成，稍后重试', profile = profileId && this.data.profiles[profileId];
       this.notice = message;
-      if (profile && error.code !== 'ai_model_result_unknown') profile.replyRetryAt = Math.max(profile.replyRetryAt || 0, this.now() + 30000);
+      if (profile && error.code !== 'ai_model_result_unknown') profile.replyRetryAt = Math.max(profile.replyRetryAt || 0, this.now() + replyBackoffMs(error, 1));
       else if (profile) delete profile.replyRetryAt;
       else this.retryAt = this.now() + 30000;
       this.event('error', profileId, context.source || (profile ? 'reply' : null), message, { ...context, errorCode: error.code }); await this.save();
@@ -3952,7 +3974,7 @@ export class AIAssistant {
           } else {
             closeModelRequest(profile, 'known-error');
             profile.replyFailureCount = (profile.replyFailureCount || 0) + 1;
-            profile.replyRetryAt = this.now() + Math.min(300000, 30000 * 2 ** Math.min(4, profile.replyFailureCount - 1));
+            profile.replyRetryAt = this.now() + replyBackoffMs(error, profile.replyFailureCount);
           }
           cursor.changedAt = this.now();
           cursor.pendingSince = cursor.changedAt;

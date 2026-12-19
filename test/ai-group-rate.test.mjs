@@ -75,7 +75,7 @@ test('realtime mode is saved and changes only the realtime prompt', async t => {
   assert.equal(a.replySelected(profile), false, '已保存的模式不能单独开启群聊回复');
 });
 
-test('proactive realtime evaluates a substantive group turn after 12 seconds while normal stays occasional', async t => {
+test('proactive realtime evaluates a substantive group turn after 5 seconds while normal stays occasional', async t => {
   const { a, bridge, profile, advance } = await fixture(t);
   await a.setGroupOptions({ contact: profile.contact, realtimeMode: 'proactive' });
   let calls = 0, system = '';
@@ -84,7 +84,7 @@ test('proactive realtime evaluates a substantive group turn after 12 seconds whi
     timestamp: Math.floor(a.now() / 1000), sender: key('member'),
     mentions: { verified: true, self: false, all: false, others: false },
   });
-  await a.tick(); advance(11999); await a.tick();
+  await a.tick(); advance(4999); await a.tick();
   assert.equal(calls, 0);
   advance(1); await a.tick();
   assert.equal(calls, 1); assert.equal(bridge.sent.length, 1);
